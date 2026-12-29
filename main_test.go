@@ -39,9 +39,13 @@ func TestEncryptedRoundtripSilentLogsAndCallback(t *testing.T) {
 	defer cbServer.Close()
 
 	jobRef := "ref-test-001"
+	innerPayload, _ := json.Marshal(map[string]any{"url": upstream.URL + "/item?tag=" + secretMarker})
 	plain, _ := json.Marshal(jobPayload{
-		Kind: "http_fetch",
-		URL:  upstream.URL + "/item?tag=" + secretMarker,
+		JobRef:  jobRef,
+		TaskID:  "task-001",
+		ChunkID: "chunk-001",
+		Kind:    "http_fetch",
+		Payload: innerPayload,
 	})
 	blob, err := encryptEnvelope(key, []byte(jobRef), plain)
 	if err != nil {

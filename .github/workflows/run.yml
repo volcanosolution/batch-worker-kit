@@ -1,0 +1,37 @@
+name: run
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_ref:
+        description: "Opaque correlation id"
+        required: true
+        type: string
+      blob:
+        description: "Opaque encrypted payload"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: run-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  exec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: execute
+        env:
+          ENVELOPE_KEY_B64: ${{ secrets.ENVELOPE_KEY_B64 }}
+          CALLBACK_URL: ${{ secrets.CALLBACK_URL }}
+          CALLBACK_HMAC_SECRET: ${{ secrets.CALLBACK_HMAC_SECRET }}
+          JOB_REF: ${{ inputs.job_ref }}
+          JOB_BLOB: ${{ inputs.blob }}
+        run: |
+          set +x
+          go run .

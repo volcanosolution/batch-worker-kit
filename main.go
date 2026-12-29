@@ -24,28 +24,32 @@ import (
 )
 
 const (
-	defaultTimeoutMs    = 12_000
-	maxTimeoutMs        = 25_000
-	defaultMaxBodyBytes = 4 * 1024 * 1024
-	maxBatchRequests    = 16
+	defaultTimeoutMs         = 12_000
+	maxTimeoutMs             = 25_000
+	defaultMaxBodyBytes      = 4 * 1024 * 1024
+	maxBatchRequests         = 16
+	maxResultJSONBytes       = 12_000_000
+	maxCallbackBodyBytes     = 16 * 1024 * 1024
+	defaultCallbackSigHeader = "X-Webhook-Signature"
+	callbackMaxAttempts      = 3
+	callbackRetryBaseDelay   = 250 * time.Millisecond
 )
 
 type jobPayload struct {
-	JobRef      string            `json:"job_ref,omitempty"`
-	TaskID      string            `json:"task_id,omitempty"`
-	ChunkID     string            `json:"chunk_id,omitempty"`
-	ChunkIndex  int               `json:"chunk_index,omitempty"`
-	Kind        string            `json:"kind"`
-	Payload     json.RawMessage   `json:"payload,omitempty"`
-	CallbackURL string            `json:"callback_url,omitempty"`
-	URL         string            `json:"url,omitempty"`
-	Method      string            `json:"method,omitempty"`
-	Headers     map[string]string `json:"headers,omitempty"`
-	Body        string            `json:"body,omitempty"`
-	Timeout     int               `json:"timeoutMs,omitempty"`
-	MaxBytes    int64             `json:"maxBytes,omitempty"`
-	Requests    []jobPayload      `json:"requests,omitempty"`
-	Echo        any               `json:"echo,omitempty"`
+	JobRef     string            `json:"job_ref,omitempty"`
+	TaskID     string            `json:"task_id,omitempty"`
+	ChunkID    string            `json:"chunk_id,omitempty"`
+	ChunkIndex *int              `json:"chunk_index,omitempty"`
+	Kind       string            `json:"kind"`
+	Payload    json.RawMessage   `json:"payload,omitempty"`
+	URL        string            `json:"url,omitempty"`
+	Method     string            `json:"method,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	Body       string            `json:"body,omitempty"`
+	Timeout    int               `json:"timeoutMs,omitempty"`
+	MaxBytes   int64             `json:"maxBytes,omitempty"`
+	Requests   []jobPayload      `json:"requests,omitempty"`
+	Echo       json.RawMessage   `json:"echo,omitempty"`
 }
 
 type fetchOutcome struct {
@@ -59,19 +63,31 @@ type fetchOutcome struct {
 }
 
 type jobResult struct {
-	JobRef    string         `json:"job_ref,omitempty"`
-	TaskID    string         `json:"task_id,omitempty"`
-	ChunkID   string         `json:"chunk_id,omitempty"`
-	OK        bool           `json:"ok"`
-	LatencyMs int64          `json:"latency_ms"`
-	Output    any            `json:"output,omitempty"`
-	Error     string         `json:"error,omitempty"`
-	Batch     []fetchOutcome `json:"batch,omitempty"`
+	JobRef     string `json:"job_ref,omitempty"`
+	TaskID     string `json:"task_id,omitempty"`
+	ChunkID    string `json:"chunk_id,omitempty"`
+	ChunkIndex *int   `json:"chunk_index,omitempty"`
+	OK         bool   `json:"ok"`
+	LatencyMs  int64  `json:"latency_ms"`
+	Output     any    `json:"output,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 type callbackEnvelope struct {
 	JobRef string `json:"job_ref"`
 	Blob   string `json:"blob"`
+}
+
+func resolveCallbackSigHeader(raw string) string {
+	if h := strings.TrimSpace(raw); h != "" {
+		return h
+	}
+	return defaultCallbackSigHeader
+}
+
+func hasNonNullJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 func decodeKey(raw string) ([]byte, error) {
@@ -135,9 +151,9 @@ func decryptEnvelope(key []byte, aad []byte, token string) ([]byte, error) {
 	return gcm.Open(nil, raw[:ns], raw[ns:], aad)
 }
 
-func signCallback(secret string, ts int64, method, pathAndQuery string, body []byte) string {
+func signCallback(secret string, ts int64, method, requestTarget string, body []byte) string {
 	bodySum := sha256.Sum256(body)
-	canonical := fmt.Sprintf("%d.%s.%s.%s", ts, strings.ToUpper(method), pathAndQuery, hex.EncodeToString(bodySum[:]))
+	canonical := fmt.Sprintf("%d.%s.%s.%s", ts, strings.ToUpper(method), requestTarget, hex.EncodeToString(bodySum[:]))
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(canonical))
 	return fmt.Sprintf("t=%d,v1=%s", ts, hex.EncodeToString(mac.Sum(nil)))
@@ -210,7 +226,15 @@ func newSafeHTTPClient(timeout time.Duration, allowLoopback bool) *http.Client {
 					return nil, errors.New("blocked_ip")
 				}
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+			var lastErr error
+			for _, ipa := range ips {
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ipa.IP.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
 		},
 	}
 	return &http.Client{
@@ -285,13 +309,19 @@ func runSingleFetch(ctx context.Context, item jobPayload, allowLoopback bool) fe
 			hdrs[strings.ToLower(k)] = v
 		}
 	}
+	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
+	errCode := ""
+	if !ok {
+		errCode = fmt.Sprintf("http_%d", resp.StatusCode)
+	}
 	return fetchOutcome{
-		OK:          resp.StatusCode >= 200 && resp.StatusCode < 300,
+		OK:          ok,
 		Status:      resp.StatusCode,
 		FinalURL:    resp.Request.URL.String(),
 		ContentType: resp.Header.Get("Content-Type"),
 		BodyBase64:  base64.StdEncoding.EncodeToString(limited),
 		Headers:     hdrs,
+		ErrorCode:   errCode,
 	}
 }
 
@@ -306,26 +336,32 @@ func executeEncryptedJob(ctx context.Context, key []byte, jobRef, blob string, a
 		return "", errors.New("invalid_payload")
 	}
 	res := jobResult{
-		JobRef:  jobRef,
-		TaskID:  job.TaskID,
-		ChunkID: job.ChunkID,
-		OK:      true,
+		JobRef:     jobRef,
+		TaskID:     job.TaskID,
+		ChunkID:    job.ChunkID,
+		ChunkIndex: job.ChunkIndex,
+		OK:         true,
 	}
 	switch strings.ToLower(strings.TrimSpace(job.Kind)) {
 	case "echo", "ping":
-		var echoed any = job.Echo
-		if len(job.Payload) > 0 {
-			var parsed any
-			if json.Unmarshal(job.Payload, &parsed) == nil {
-				echoed = parsed
-			}
+		var echoed any
+		switch {
+		case hasNonNullJSON(job.Payload):
+			echoed = job.Payload
+		case hasNonNullJSON(job.Echo):
+			echoed = job.Echo
 		}
 		res.Output = map[string]any{"ok": true, "echo": echoed}
 	case "http_fetch":
 		spec := job
-		if len(job.Payload) > 0 {
+		if hasNonNullJSON(job.Payload) {
 			var inner jobPayload
-			if json.Unmarshal(job.Payload, &inner) == nil && inner.URL != "" {
+			if err := json.Unmarshal(job.Payload, &inner); err != nil {
+				res.OK = false
+				res.Error = "invalid_fetch_payload"
+				break
+			}
+			if inner.URL != "" {
 				spec = inner
 			}
 		}
@@ -335,32 +371,54 @@ func executeEncryptedJob(ctx context.Context, key []byte, jobRef, blob string, a
 		if !out.OK {
 			res.Error = out.ErrorCode
 		}
-	case "http_fetch_batch":
+	case "http_fetch_batch", "http_batch":
 		reqs := job.Requests
-		if len(reqs) == 0 && len(job.Payload) > 0 {
+		if len(reqs) == 0 && hasNonNullJSON(job.Payload) {
 			var inner struct {
 				Requests []jobPayload `json:"requests"`
 			}
-			if json.Unmarshal(job.Payload, &inner) == nil {
-				reqs = inner.Requests
+			if err := json.Unmarshal(job.Payload, &inner); err != nil {
+				res.OK = false
+				res.Error = "invalid_batch_payload"
+				break
 			}
+			reqs = inner.Requests
 		}
-		n := len(reqs)
-		if n > maxBatchRequests {
-			n = maxBatchRequests
+		if len(reqs) == 0 {
+			res.OK = false
+			res.Error = "empty_batch"
+			break
 		}
-		outs := make([]fetchOutcome, n)
+		if len(reqs) > maxBatchRequests {
+			res.OK = false
+			res.Error = "batch_too_large"
+			break
+		}
+		outs := make([]fetchOutcome, len(reqs))
 		var wg sync.WaitGroup
-		for i := 0; i < n; i++ {
+		for i, reqItem := range reqs {
 			wg.Add(1)
 			go func(idx int, req jobPayload) {
 				defer wg.Done()
 				outs[idx] = runSingleFetch(ctx, req, allowLoopback)
-			}(i, reqs[i])
+			}(i, reqItem)
 		}
 		wg.Wait()
-		res.Batch = outs
+		succeeded := 0
+		for _, out := range outs {
+			if out.OK {
+				succeeded++
+			}
+		}
 		res.Output = map[string]any{"results": outs}
+		if succeeded != len(outs) {
+			res.OK = false
+			if succeeded == 0 {
+				res.Error = "batch_all_failed"
+			} else {
+				res.Error = "batch_partial_failure"
+			}
+		}
 	default:
 		res.OK = false
 		res.Error = "unsupported_kind"
@@ -373,41 +431,86 @@ func executeEncryptedJob(ctx context.Context, key []byte, jobRef, blob string, a
 	if err != nil {
 		return "", errors.New("marshal_failed")
 	}
+	if len(resJSON) > maxResultJSONBytes {
+		oversized := jobResult{
+			JobRef:     res.JobRef,
+			TaskID:     res.TaskID,
+			ChunkID:    res.ChunkID,
+			ChunkIndex: res.ChunkIndex,
+			OK:         false,
+			LatencyMs:  res.LatencyMs,
+			Error:      "result_too_large",
+		}
+		resJSON, err = json.Marshal(oversized)
+		if err != nil {
+			return "", errors.New("marshal_failed")
+		}
+	}
 	return encryptEnvelope(key, []byte(jobRef), resJSON)
 }
 
-func postEncryptedCallback(ctx context.Context, cbURL, hmacSecret, jobRef, outBlob string, allowLoopback bool) error {
+func postEncryptedCallback(ctx context.Context, cbURL, hmacSecret, sigHeader, jobRef, outBlob string, allowLoopback bool) error {
 	u, err := validateTargetURL(cbURL, allowLoopback)
 	if err != nil {
 		return errors.New("invalid_callback")
+	}
+	if strings.TrimSpace(hmacSecret) == "" {
+		return errors.New("missing_callback_secret")
 	}
 	body, err := json.Marshal(callbackEnvelope{JobRef: jobRef, Blob: outBlob})
 	if err != nil {
 		return errors.New("callback_marshal")
 	}
-	pq := u.EscapedPath()
-	if u.RawQuery != "" {
-		pq += "?" + u.RawQuery
+	if len(body) > maxCallbackBodyBytes {
+		return errors.New("callback_too_large")
 	}
-	sig := signCallback(hmacSecret, time.Now().Unix(), http.MethodPost, pq, body)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
-	if err != nil {
-		return errors.New("callback_req")
+	headerName := resolveCallbackSigHeader(sigHeader)
+	requestTarget := u.RequestURI()
+	client := newSafeHTTPClient(15*time.Second, allowLoopback)
+
+	var lastErr error
+	for attempt := 1; attempt <= callbackMaxAttempts; attempt++ {
+		if attempt > 1 {
+			delay := callbackRetryBaseDelay * time.Duration(1<<(attempt-2))
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+
+		sig := signCallback(hmacSecret, time.Now().Unix(), http.MethodPost, requestTarget, body)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
+		if err != nil {
+			return errors.New("callback_req")
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(headerName, sig)
+		req.Header.Set("User-Agent", "batch-worker-kit/1.0")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = errors.New("callback_send")
+			if ctx.Err() != nil {
+				return lastErr
+			}
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return nil
+		}
+		lastErr = errors.New("callback_status")
+		if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
+			continue
+		}
+		return lastErr
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-OmniTask-Signature", sig)
-	req.Header.Set("User-Agent", "batch-worker-kit/1.0")
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return errors.New("callback_send")
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return errors.New("callback_status")
-	}
-	return nil
+	return lastErr
 }
 
 func runFromEnv(stdout io.Writer) error {
@@ -423,6 +526,22 @@ func runFromEnv(stdout io.Writer) error {
 		fmt.Fprintln(stdout, "status=err")
 		return errors.New("missing_inputs")
 	}
+	cbURL := strings.TrimSpace(os.Getenv("CALLBACK_URL"))
+	if cbURL == "" {
+		fmt.Fprintln(stdout, "status=err")
+		return errors.New("missing_callback_url")
+	}
+	if _, err := validateTargetURL(cbURL, allowLoopback); err != nil {
+		fmt.Fprintln(stdout, "status=err")
+		return errors.New("invalid_callback")
+	}
+	cbSecret := strings.TrimSpace(os.Getenv("CALLBACK_HMAC_SECRET"))
+	if cbSecret == "" {
+		fmt.Fprintln(stdout, "status=err")
+		return errors.New("missing_callback_secret")
+	}
+	cbSigHeader := resolveCallbackSigHeader(os.Getenv("CALLBACK_SIG_HEADER"))
+
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	outBlob, err := executeEncryptedJob(ctx, key, jobRef, blob, allowLoopback)
@@ -430,17 +549,9 @@ func runFromEnv(stdout io.Writer) error {
 		fmt.Fprintln(stdout, "status=err")
 		return err
 	}
-	cbURL := strings.TrimSpace(os.Getenv("CALLBACK_URL"))
-	cbSecret := strings.TrimSpace(os.Getenv("CALLBACK_HMAC_SECRET"))
-	if cbURL != "" {
-		if cbSecret == "" {
-			fmt.Fprintln(stdout, "status=err")
-			return errors.New("missing_callback_secret")
-		}
-		if err := postEncryptedCallback(ctx, cbURL, cbSecret, jobRef, outBlob, allowLoopback); err != nil {
-			fmt.Fprintln(stdout, "status=err")
-			return err
-		}
+	if err := postEncryptedCallback(ctx, cbURL, cbSecret, cbSigHeader, jobRef, outBlob, allowLoopback); err != nil {
+		fmt.Fprintln(stdout, "status=err")
+		return err
 	}
 	fmt.Fprintln(stdout, "status=ok")
 	return nil

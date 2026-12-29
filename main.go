@@ -31,15 +31,21 @@ const (
 )
 
 type jobPayload struct {
-	Kind     string            `json:"kind"`
-	URL      string            `json:"url,omitempty"`
-	Method   string            `json:"method,omitempty"`
-	Headers  map[string]string `json:"headers,omitempty"`
-	Body     string            `json:"body,omitempty"`
-	Timeout  int               `json:"timeoutMs,omitempty"`
-	MaxBytes int64             `json:"maxBytes,omitempty"`
-	Requests []jobPayload      `json:"requests,omitempty"`
-	Echo     any               `json:"echo,omitempty"`
+	JobRef      string            `json:"job_ref,omitempty"`
+	TaskID      string            `json:"task_id,omitempty"`
+	ChunkID     string            `json:"chunk_id,omitempty"`
+	ChunkIndex  int               `json:"chunk_index,omitempty"`
+	Kind        string            `json:"kind"`
+	Payload     json.RawMessage   `json:"payload,omitempty"`
+	CallbackURL string            `json:"callback_url,omitempty"`
+	URL         string            `json:"url,omitempty"`
+	Method      string            `json:"method,omitempty"`
+	Headers     map[string]string `json:"headers,omitempty"`
+	Body        string            `json:"body,omitempty"`
+	Timeout     int               `json:"timeoutMs,omitempty"`
+	MaxBytes    int64             `json:"maxBytes,omitempty"`
+	Requests    []jobPayload      `json:"requests,omitempty"`
+	Echo        any               `json:"echo,omitempty"`
 }
 
 type fetchOutcome struct {
@@ -53,16 +59,18 @@ type fetchOutcome struct {
 }
 
 type jobResult struct {
-	JobRef     string          `json:"jobRef"`
-	OK         bool            `json:"ok"`
-	DurationMs int64           `json:"durationMs"`
-	Result     any             `json:"result,omitempty"`
-	ErrorCode  string          `json:"errorCode,omitempty"`
-	Batch      []fetchOutcome  `json:"batch,omitempty"`
+	JobRef    string         `json:"job_ref,omitempty"`
+	TaskID    string         `json:"task_id,omitempty"`
+	ChunkID   string         `json:"chunk_id,omitempty"`
+	OK        bool           `json:"ok"`
+	LatencyMs int64          `json:"latency_ms"`
+	Output    any            `json:"output,omitempty"`
+	Error     string         `json:"error,omitempty"`
+	Batch     []fetchOutcome `json:"batch,omitempty"`
 }
 
 type callbackEnvelope struct {
-	JobRef string `json:"jobRef"`
+	JobRef string `json:"job_ref"`
 	Blob   string `json:"blob"`
 }
 
@@ -297,19 +305,47 @@ func executeEncryptedJob(ctx context.Context, key []byte, jobRef, blob string, a
 	if err := json.Unmarshal(plain, &job); err != nil {
 		return "", errors.New("invalid_payload")
 	}
-	res := jobResult{JobRef: jobRef, OK: true}
+	res := jobResult{
+		JobRef:  jobRef,
+		TaskID:  job.TaskID,
+		ChunkID: job.ChunkID,
+		OK:      true,
+	}
 	switch strings.ToLower(strings.TrimSpace(job.Kind)) {
 	case "echo", "ping":
-		res.Result = job.Echo
+		var echoed any = job.Echo
+		if len(job.Payload) > 0 {
+			var parsed any
+			if json.Unmarshal(job.Payload, &parsed) == nil {
+				echoed = parsed
+			}
+		}
+		res.Output = map[string]any{"ok": true, "echo": echoed}
 	case "http_fetch":
-		out := runSingleFetch(ctx, job, allowLoopback)
+		spec := job
+		if len(job.Payload) > 0 {
+			var inner jobPayload
+			if json.Unmarshal(job.Payload, &inner) == nil && inner.URL != "" {
+				spec = inner
+			}
+		}
+		out := runSingleFetch(ctx, spec, allowLoopback)
 		res.OK = out.OK
-		res.Result = out
+		res.Output = out
 		if !out.OK {
-			res.ErrorCode = out.ErrorCode
+			res.Error = out.ErrorCode
 		}
 	case "http_fetch_batch":
-		n := len(job.Requests)
+		reqs := job.Requests
+		if len(reqs) == 0 && len(job.Payload) > 0 {
+			var inner struct {
+				Requests []jobPayload `json:"requests"`
+			}
+			if json.Unmarshal(job.Payload, &inner) == nil {
+				reqs = inner.Requests
+			}
+		}
+		n := len(reqs)
 		if n > maxBatchRequests {
 			n = maxBatchRequests
 		}
@@ -320,15 +356,19 @@ func executeEncryptedJob(ctx context.Context, key []byte, jobRef, blob string, a
 			go func(idx int, req jobPayload) {
 				defer wg.Done()
 				outs[idx] = runSingleFetch(ctx, req, allowLoopback)
-			}(i, job.Requests[i])
+			}(i, reqs[i])
 		}
 		wg.Wait()
 		res.Batch = outs
+		res.Output = map[string]any{"results": outs}
 	default:
 		res.OK = false
-		res.ErrorCode = "unsupported_kind"
+		res.Error = "unsupported_kind"
 	}
-	res.DurationMs = time.Since(started).Milliseconds()
+	res.LatencyMs = time.Since(started).Milliseconds()
+	if res.LatencyMs <= 0 {
+		res.LatencyMs = 1
+	}
 	resJSON, err := json.Marshal(res)
 	if err != nil {
 		return "", errors.New("marshal_failed")

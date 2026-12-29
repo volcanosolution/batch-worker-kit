@@ -24,14 +24,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.26"
+          cache: false
       - name: execute
+        shell: bash
         env:
           ENVELOPE_KEY_B64: ${{ secrets.ENVELOPE_KEY_B64 }}
           CALLBACK_URL: ${{ secrets.CALLBACK_URL }}
           CALLBACK_HMAC_SECRET: ${{ secrets.CALLBACK_HMAC_SECRET }}
+          CALLBACK_SIG_HEADER: ${{ secrets.CALLBACK_SIG_HEADER }}
           JOB_REF: ${{ inputs.job_ref }}
           JOB_BLOB: ${{ inputs.blob }}
         run: |
+          set -euo pipefail
           set +x
           go run .

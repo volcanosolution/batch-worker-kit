@@ -14,13 +14,31 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: prune-old-runs
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           set +x
           CUTOFF=$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)
-          gh api "repos/${REPO}/actions/runs?per_page=100" --jq ".workflow_runs[] | select(.status == \"completed\" and .created_at < \"${CUTOFF}\") | .id" | while read -r id; do
-            [ -n "$id" ] && gh api -X DELETE "repos/${REPO}/actions/runs/${id}" >/dev/null 2>&1 || true
-          done
+          ids_output=$(gh api --paginate "repos/${REPO}/actions/workflows/run.yml/runs?status=completed&per_page=100" \
+            --jq ".workflow_runs[] | select(.status == \"completed\" and .created_at < \"${CUTOFF}\") | .id")
+
+          deleted=0
+          failed=0
+          while IFS= read -r id; do
+            [[ -z "$id" ]] && continue
+            if gh api -X DELETE "repos/${REPO}/actions/runs/${id}" >/dev/null 2>&1; then
+              deleted=$((deleted + 1))
+            else
+              failed=$((failed + 1))
+            fi
+          done <<< "$ids_output"
+
+          echo "deleted=${deleted} failed=${failed}"
+          if (( failed > 0 )); then
+            echo "status=err"
+            exit 1
+          fi
           echo "status=ok"
